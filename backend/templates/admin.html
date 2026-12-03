@@ -1175,6 +1175,36 @@
                 { val: "finalizado", label: "Finalizado" }
             ].map(opt => `<option value="${opt.val}" ${pedido.status === opt.val ? 'selected' : ''}>${opt.label}</option>`).join("");
 
+            const isPixPendente = !pedido.pago
+                && (pedido.status === "aguardando_pagamento" || pedido.status === "expirado")
+                && (pedido.forma_pagamento || "").toLowerCase().includes("pix");
+
+            const controleStatusHTML = isPixPendente
+                ? `
+                <div class="rounded-xl border border-purple-500/30 bg-purple-500/5 p-3 space-y-2">
+                    <p class="text-[10px] font-black uppercase text-purple-300 flex items-center gap-1.5">
+                        <i class="fa-brands fa-pix"></i> Pagamento PIX Pendente / Expirado
+                    </p>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <button type="button" onclick="revalidarPixPedido(${pedido.id})" class="rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-xs font-bold text-sky-300 hover:bg-sky-500/20 transition active:scale-95 flex items-center justify-center gap-1.5">
+                            <i class="fa-solid fa-rotate"></i> Verificar na InfinitePay
+                        </button>
+                        <button type="button" onclick="confirmarPixManual(${pedido.id})" class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs font-bold text-emerald-300 hover:bg-emerald-500/20 transition active:scale-95 flex items-center justify-center gap-1.5">
+                            <i class="fa-solid fa-check-double"></i> Confirmar PIX Manualmente
+                        </button>
+                    </div>
+                </div>
+                `
+                : `
+                <!-- SELETOR DE STATUS DIRETO NO MODAL -->
+                <div class="rounded-xl border border-[#30363d] bg-[#0d1117] p-2.5">
+                    <label class="block text-[10px] font-black uppercase text-gray-400 mb-1">Alterar Status do Pedido:</label>
+                    <select onchange="moverPedido(${pedido.id}, this.value)" class="w-full rounded-lg border border-[#30363d] bg-[#161b22] px-3 py-2 text-xs font-bold text-white focus:border-[#FF9F0D] focus:outline-none">
+                        ${statusOptions}
+                    </select>
+                </div>
+                `;
+
             document.getElementById("modal-corpo").innerHTML = `
                 <div class="grid grid-cols-2 gap-2 pb-3 border-b border-[#30363d]">
                     <div>
@@ -1187,13 +1217,7 @@
                     </div>
                 </div>
 
-                <!-- SELETOR DE STATUS DIRETO NO MODAL -->
-                <div class="rounded-xl border border-[#30363d] bg-[#0d1117] p-2.5">
-                    <label class="block text-[10px] font-black uppercase text-gray-400 mb-1">Alterar Status do Pedido:</label>
-                    <select onchange="moverPedido(${pedido.id}, this.value)" class="w-full rounded-lg border border-[#30363d] bg-[#161b22] px-3 py-2 text-xs font-bold text-white focus:border-[#FF9F0D] focus:outline-none">
-                        ${statusOptions}
-                    </select>
-                </div>
+                ${controleStatusHTML}
 
                 <!-- NOTIFICAÇÕES WHATSAPP RÁPIDAS (1-CLIQUE) -->
                 <div class="rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-3">
@@ -1271,6 +1295,69 @@
             const modal = document.getElementById("pedido-modal");
             modal.classList.add("hidden");
             modal.classList.remove("flex");
+        }
+
+        async function atualizarDadosAposAcaoPix(pedidoAtualizado) {
+            if (pedidoAtualizado && pedidoAtualizado.id) {
+                pedidosCache[pedidoAtualizado.id] = pedidoAtualizado;
+                const idx = todosPedidosLista.findIndex(p => p.id === pedidoAtualizado.id);
+                if (idx >= 0) todosPedidosLista[idx] = pedidoAtualizado;
+            }
+            await carregarPedidos();
+            const modalTodos = document.getElementById("modal-todos-pedidos");
+            if (modalTodos && !modalTodos.classList.contains("hidden")) {
+                aplicarFiltrosHistorico();
+            }
+            if (pedidoAtualizado && pedidoAtualizado.id) {
+                abrirDetalhe(pedidoAtualizado.id);
+            }
+        }
+
+        async function revalidarPixPedido(id) {
+            try {
+                const response = await fetch(`/api/admin/pedidos/${id}/revalidar-pix`, {
+                    method: "POST",
+                    credentials: "same-origin"
+                });
+                const data = await response.json().catch(() => ({}));
+                if (response.status === 401) {
+                    window.location.href = "/admin/login";
+                    return;
+                }
+                if (!response.ok) {
+                    alert(data.detail || "Não foi possível verificar o pagamento na InfinitePay.");
+                    return;
+                }
+                alert(data.mensagem || "Verificação concluída.");
+                await atualizarDadosAposAcaoPix(data.pedido);
+            } catch (err) {
+                alert("Erro de comunicação ao verificar o pagamento PIX.");
+            }
+        }
+
+        async function confirmarPixManual(id) {
+            if (!confirm(`Confirma que o PIX do pedido #${id} já caiu na conta e deseja enviar o pedido para Aguardando Aprovação?`)) {
+                return;
+            }
+            try {
+                const response = await fetch(`/api/admin/pedidos/${id}/confirmar-pix`, {
+                    method: "POST",
+                    credentials: "same-origin"
+                });
+                const data = await response.json().catch(() => ({}));
+                if (response.status === 401) {
+                    window.location.href = "/admin/login";
+                    return;
+                }
+                if (!response.ok) {
+                    alert(data.detail || "Não foi possível confirmar o pagamento PIX.");
+                    return;
+                }
+                alert(data.mensagem || "PIX confirmado com sucesso!");
+                await atualizarDadosAposAcaoPix(data.pedido);
+            } catch (err) {
+                alert("Erro de comunicação ao confirmar o pagamento PIX.");
+            }
         }
 
         // ======================= TODOS OS PEDIDOS =======================

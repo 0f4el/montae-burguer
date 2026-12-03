@@ -1,47 +1,28 @@
 import sys
 import os
+import tempfile
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
+_TEMP_DIR = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+os.environ["DATABASE_URL"] = "sqlite:///" + (Path(_TEMP_DIR.name) / "test_features.db").as_posix()
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from app import app, db, restaurante_aberto, expirar_pedidos_pendentes_antigos
-from models import Pedido, STATUS_AGUARDANDO_PAGAMENTO, STATUS_EXPIRADO
-
-from models import STATUS_CANCELADO
-
-from models import Configuracao
+from models import Pedido, STATUS_AGUARDANDO_PAGAMENTO, STATUS_EXPIRADO, Configuracao
 
 def test_schedules():
     with app.app_context():
-        Configuracao.set("ignorar_horario_funcionamento", "false")
-        os.environ["IGNORAR_HORARIO_FUNCIONAMENTO"] = "false"
-        # Terça 19:00 BRT -> Fechado
-        dt_terca = datetime(2026, 9, 8, 22, 0, tzinfo=timezone.utc)
-        aberto_terca, msg = restaurante_aberto(dt_terca)
-        assert not aberto_terca, f"Terça deveria estar fechado, obtido: {aberto_terca}"
+        Configuracao.set("horario_funcionamento_ativo", "false")
+        aberto_desativado, msg = restaurante_aberto()
+        assert not aberto_desativado, f"Deveria estar fechado quando desativado, obtido: {aberto_desativado}"
         assert "fechado" in msg.lower()
 
-        # Quarta 19:00 BRT -> Aberto
-        dt_quarta = datetime(2026, 9, 9, 22, 0, tzinfo=timezone.utc)
-        aberto_quarta, msg = restaurante_aberto(dt_quarta)
-        assert aberto_quarta, f"Quarta 19:00 deveria estar aberto, obtido: {aberto_quarta}"
+        Configuracao.set("horario_funcionamento_ativo", "true")
+        aberto_ativado, _ = restaurante_aberto()
+        assert aberto_ativado, f"Deveria estar aberto quando ativado, obtido: {aberto_ativado}"
 
-        # Quarta 15:00 BRT -> Fechado
-        dt_quarta_tarde = datetime(2026, 9, 9, 18, 0, tzinfo=timezone.utc)
-        aberto_quarta_tarde, msg = restaurante_aberto(dt_quarta_tarde)
-        assert not aberto_quarta_tarde, "Quarta 15:00 deveria estar fechado"
-
-        # Sexta 23:30 BRT -> Aberto (vai até 00:00)
-        dt_sex_noite = datetime(2026, 9, 12, 2, 30, tzinfo=timezone.utc)
-        aberto_sex, msg = restaurante_aberto(dt_sex_noite)
-        assert aberto_sex, "Sexta 23:30 deveria estar aberto"
-
-        # Domingo 23:30 BRT -> Fechado (vai até 23:00)
-        dt_dom_noite = datetime(2026, 9, 14, 2, 30, tzinfo=timezone.utc)
-        aberto_dom, msg = restaurante_aberto(dt_dom_noite)
-        assert not aberto_dom, "Domingo 23:30 deveria estar fechado"
-
-        print("✓ Testes de horários de funcionamento passaram com sucesso!")
+        print("✓ Testes de status de funcionamento passaram com sucesso!")
 
 def test_expiration():
     with app.app_context():
@@ -61,12 +42,12 @@ def test_expiration():
         db.session.add_all([p1, p2])
         db.session.commit()
 
-        expirados = expirar_pedidos_pendentes_antigos(minutos=60)
+        expirar_pedidos_pendentes_antigos(minutos=60)
         db.session.refresh(p1)
         db.session.refresh(p2)
-        assert p1.status == STATUS_CANCELADO, f"p1 deveria ser cancelado mas é {p1.status}"
+        assert p1.status == STATUS_EXPIRADO, f"p1 deveria ser expirado mas é {p1.status}"
         assert p2.status == STATUS_AGUARDANDO_PAGAMENTO, f"p2 deveria ser aguardando_pagamento mas é {p2.status}"
-        print("✓ Teste de cancelamento/expiração de pedidos PIX antigos passou com sucesso!")
+        print("✓ Teste de expiração de pedidos PIX antigos passou com sucesso!")
 
         db.session.delete(p1)
         db.session.delete(p2)
@@ -183,9 +164,15 @@ def test_dashboard_clientes_mais_pedidos():
             print("✓ Teste do ranking de clientes e filtros por nome/telefone passou com sucesso!")
 
 if __name__ == "__main__":
-    test_schedules()
-    test_expiration()
-    test_adicionais()
-    test_dashboard()
-    test_dashboard_clientes_mais_pedidos()
-    print("TODOS OS TESTES PASSARAM COM SUCESSO!")
+    try:
+        test_schedules()
+        test_expiration()
+        test_adicionais()
+        test_dashboard()
+        test_dashboard_clientes_mais_pedidos()
+        print("TODOS OS TESTES PASSARAM COM SUCESSO!")
+    finally:
+        with app.app_context():
+            db.session.remove()
+            db.engine.dispose()
+        _TEMP_DIR.cleanup()

@@ -134,31 +134,53 @@ def expirar_pedidos_pendentes_antigos(minutos=60):
         print(f"Erro ao expirar pedidos antigos: {exc}")
         db.session.rollback()
 
-def revalidar_pagamentos_pendentes(minutos_min=2, minutos_max=55):
+_ultima_revalidacao_em = None
+
+
+def registrar_metadados_infinitepay(pedido, transaction_nsu=None, invoice_slug=None):
+    """Salva identificadores da InfinitePay sem sobrescrever valores já preenchidos."""
+    if not pedido:
+        return
+    alterado = False
+    if transaction_nsu and not pedido.transaction_nsu:
+        pedido.transaction_nsu = transaction_nsu
+        alterado = True
+    if invoice_slug and not pedido.invoice_slug:
+        pedido.invoice_slug = invoice_slug
+        alterado = True
+    if alterado:
+        pedido.atualizado_em = agora_utc()
+        db.session.commit()
+
+
+def revalidar_pagamentos_pendentes(minutos_min=1, minutos_max=1440, cooldown_segundos=0):
     """
-    Rede de segurança: re-consulta a InfinitePay para pedidos que ainda estão
-    aguardando pagamento mas já possuem transaction_nsu salvo (ou seja, o cliente
-    já passou pelo checkout). Isso cobre cenários onde o webhook falhou ou o
-    cliente fechou o navegador antes do redirect.
-    Só verifica pedidos criados entre `minutos_min` e `minutos_max` atrás para
-    não sobrecarregar a API nem verificar pedidos muito antigos (que serão expirados).
+    Rede de segurança: re-consulta a InfinitePay para pedidos não pagos
+    (aguardando pagamento ou expirados recentemente) que já possuem
+    order_nsu, transaction_nsu e invoice_slug salvos.
     """
+    global _ultima_revalidacao_em
     try:
         agora = agora_utc()
+        if cooldown_segundos and _ultima_revalidacao_em is not None:
+            if (agora - _ultima_revalidacao_em).total_seconds() < cooldown_segundos:
+                return
+        _ultima_revalidacao_em = agora
+
         limite_recente = agora - timedelta(minutes=minutos_min)
         limite_antigo = agora - timedelta(minutes=minutos_max)
-        slug = os.getenv("INFINITEPAY_HANDLE", "").strip()
 
         pedidos = (
             Pedido.query.filter(
-                Pedido.status == STATUS_AGUARDANDO_PAGAMENTO,
+                Pedido.status.in_([STATUS_AGUARDANDO_PAGAMENTO, STATUS_EXPIRADO]),
                 Pedido.pago == False,  # noqa: E712
                 Pedido.order_nsu.isnot(None),
                 Pedido.transaction_nsu.isnot(None),
+                Pedido.invoice_slug.isnot(None),
                 Pedido.criado_em >= limite_antigo,
                 Pedido.criado_em <= limite_recente,
             )
-            .order_by(Pedido.criado_em.asc())
+            .order_by(Pedido.criado_em.desc())
             .limit(5)
             .all()
         )
@@ -166,7 +188,7 @@ def revalidar_pagamentos_pendentes(minutos_min=2, minutos_max=55):
         for pedido in pedidos:
             try:
                 pagamento, falha = consultar_pagamento_infinitepay(
-                    pedido.order_nsu, pedido.transaction_nsu, slug
+                    pedido.order_nsu, pedido.transaction_nsu, pedido.invoice_slug
                 )
                 if not falha and pagamento and pagamento.get("paid"):
                     ativar_pedido_pago(pedido, pagamento.get("capture_method") or "pix")
@@ -368,17 +390,18 @@ def montar_itens(payload_itens):
 
 with app.app_context():
     db.create_all()
-    # Migração: adiciona coluna transaction_nsu se ainda não existir (sem Alembic)
+    # Migração: adiciona colunas transaction_nsu e invoice_slug se ainda não existirem (sem Alembic)
     try:
         from sqlalchemy import inspect, text
         inspector = inspect(db.engine)
         colunas = [col["name"] for col in inspector.get_columns("pedidos")]
-        if "transaction_nsu" not in colunas:
-            db.session.execute(text("ALTER TABLE pedidos ADD COLUMN transaction_nsu VARCHAR(120)"))
-            db.session.commit()
-            print("Migração: coluna transaction_nsu adicionada à tabela pedidos.")
+        for coluna_nome in ("transaction_nsu", "invoice_slug"):
+            if coluna_nome not in colunas:
+                db.session.execute(text(f"ALTER TABLE pedidos ADD COLUMN {coluna_nome} VARCHAR(120)"))
+                db.session.commit()
+                print(f"Migração: coluna {coluna_nome} adicionada à tabela pedidos.")
     except Exception as exc:
-        print(f"Migração transaction_nsu ignorada (pode já existir): {exc}")
+        print(f"Migração de colunas InfinitePay ignorada (podem já existir): {exc}")
         db.session.rollback()
 
 
@@ -505,6 +528,8 @@ def criar_pedido():
             db.session.rollback()
             return falha
         pedido.order_nsu = checkout["order_nsu"]
+        if checkout.get("invoice_slug"):
+            pedido.invoice_slug = checkout["invoice_slug"]
         db.session.commit()
         resposta["pedido"] = pedido.to_dict()
         resposta["checkout_url"] = checkout["checkout_url"]
@@ -562,20 +587,28 @@ def acompanhar_pedido():
 def verificar_pix():
     expirar_pedidos_pendentes_antigos()
     data = request.get_json(silent=True) or {}
-    campos = ("order_nsu", "transaction_nsu", "slug")
-    if any(not str(data.get(campo) or "").strip() for campo in campos):
+    order_nsu = str(data.get("order_nsu") or "").strip()
+    transaction_nsu = str(data.get("transaction_nsu") or "").strip()
+    slug = str(data.get("slug") or data.get("invoice_slug") or "").strip()
+    if not order_nsu or not transaction_nsu or not slug:
         return erro("Dados de confirmação incompletos.")
 
-    pagamento, falha = consultar_pagamento_infinitepay(
-        data["order_nsu"], data["transaction_nsu"], data["slug"]
-    )
+    pedido = Pedido.query.filter_by(order_nsu=order_nsu).first()
+    registrar_metadados_infinitepay(pedido, transaction_nsu=transaction_nsu, invoice_slug=slug)
+
+    if pedido and pedido.pago:
+        return jsonify(
+            {
+                "paid": True,
+                "capture_method": pedido.captura_pagamento or "pix",
+                "pedido": pedido.to_dict(),
+            }
+        )
+
+    pagamento, falha = consultar_pagamento_infinitepay(order_nsu, transaction_nsu, slug)
     if falha:
         return falha
 
-    pedido = Pedido.query.filter_by(order_nsu=data["order_nsu"]).first()
-    if pedido and not pedido.transaction_nsu:
-        pedido.transaction_nsu = data["transaction_nsu"]
-        db.session.commit()
     if pagamento["paid"] and pedido:
         ativar_pedido_pago(pedido, pagamento.get("capture_method"))
 
@@ -591,33 +624,49 @@ def verificar_pix():
 @app.post("/api/webhooks/infinitepay")
 def webhook_infinitepay():
     payload = request.get_json(silent=True) or {}
-    order_nsu = payload.get("order_nsu")
-    transaction_nsu = payload.get("transaction_nsu")
-    slug = payload.get("slug") or os.getenv("INFINITEPAY_HANDLE", "").strip()
+    order_nsu = str(payload.get("order_nsu") or "").strip()
+    transaction_nsu = str(payload.get("transaction_nsu") or "").strip()
+    invoice_slug = str(payload.get("invoice_slug") or payload.get("slug") or "").strip()
 
-    if order_nsu and transaction_nsu:
-        pedido = Pedido.query.filter_by(order_nsu=order_nsu).first()
-        if pedido:
-            # Salva transaction_nsu para possibilitar re-consultas futuras (polling)
-            if not pedido.transaction_nsu:
-                pedido.transaction_nsu = transaction_nsu
-                db.session.commit()
-            if not pedido.pago:
-                # Consulta a API da InfinitePay para validar autenticidade do pagamento
-                pagamento, falha = consultar_pagamento_infinitepay(order_nsu, transaction_nsu, slug)
-                if not falha and pagamento and pagamento.get("paid"):
-                    ativar_pedido_pago(pedido, pagamento.get("capture_method") or payload.get("capture_method") or "pix")
-                    print(f"Pagamento InfinitePay autenticado e confirmado para o pedido {order_nsu}.")
-                else:
-                    print(f"Webhook InfinitePay recebido mas o pagamento não foi validado na API: {order_nsu}")
-    return {"status": "ok"}
+    if not order_nsu or not transaction_nsu:
+        return erro("Payload de webhook incompleto.", 400)
+
+    pedido = Pedido.query.filter_by(order_nsu=order_nsu).first()
+    if not pedido:
+        print(f"Webhook InfinitePay ignorado: pedido não encontrado para order_nsu={order_nsu}.")
+        return {"status": "ok"}
+
+    # Salva transaction_nsu e invoice_slug antes da consulta para permitir revalidação (polling)
+    registrar_metadados_infinitepay(pedido, transaction_nsu=transaction_nsu, invoice_slug=invoice_slug)
+
+    if pedido.pago:
+        return {"status": "ok"}
+
+    slug_consulta = invoice_slug or pedido.invoice_slug
+    if not slug_consulta:
+        print(f"Webhook InfinitePay sem invoice_slug para pedido {order_nsu}.")
+        return erro("invoice_slug ausente no webhook.", 400)
+
+    # Consulta a API da InfinitePay para validar autenticidade do pagamento
+    pagamento, falha = consultar_pagamento_infinitepay(order_nsu, transaction_nsu, slug_consulta)
+    if falha:
+        print(f"Webhook InfinitePay: falha ao consultar API para {order_nsu}.")
+        return erro("Não foi possível validar o pagamento na InfinitePay.", 502)
+
+    if pagamento and pagamento.get("paid"):
+        ativar_pedido_pago(pedido, pagamento.get("capture_method") or payload.get("capture_method") or "pix")
+        print(f"Pagamento InfinitePay autenticado e confirmado para o pedido {order_nsu}.")
+        return {"status": "ok"}
+
+    print(f"Webhook InfinitePay recebido mas pagamento ainda não consta como pago na API: {order_nsu}")
+    return erro("Pagamento ainda não confirmado na InfinitePay.", 400)
 
 
 @app.get("/api/admin/pedidos")
 @login_admin_obrigatorio
 def admin_listar_pedidos():
     expirar_pedidos_pendentes_antigos()
-    revalidar_pagamentos_pendentes()
+    revalidar_pagamentos_pendentes(cooldown_segundos=20)
     pedidos = (
         Pedido.query.filter(Pedido.status.in_(STATUS_KANBAN))
         .order_by(Pedido.criado_em.asc())
@@ -1044,6 +1093,65 @@ def admin_atualizar_status(pedido_id):
     pedido.atualizado_em = agora_utc()
     db.session.commit()
     return jsonify({"pedido": pedido.to_dict()})
+
+
+@app.post("/api/admin/pedidos/<int:pedido_id>/revalidar-pix")
+@login_admin_obrigatorio
+def admin_revalidar_pix(pedido_id):
+    pedido = Pedido.query.get_or_404(pedido_id)
+    if pedido.pago:
+        return jsonify({
+            "paid": True,
+            "mensagem": "Este pedido já está marcado como pago.",
+            "pedido": pedido.to_dict(),
+        })
+
+    if not pedido.order_nsu or not pedido.transaction_nsu or not pedido.invoice_slug:
+        return erro(
+            "A InfinitePay ainda não enviou os identificadores da transação para este pedido. "
+            "Se você já confirmou o PIX na conta, utilize a opção 'Confirmar PIX Manualmente'.",
+            409,
+        )
+
+    pagamento, falha = consultar_pagamento_infinitepay(
+        pedido.order_nsu, pedido.transaction_nsu, pedido.invoice_slug
+    )
+    if falha:
+        return falha
+
+    if pagamento and pagamento.get("paid"):
+        ativar_pedido_pago(pedido, pagamento.get("capture_method") or "pix")
+        return jsonify({
+            "paid": True,
+            "mensagem": "Pagamento confirmado pela InfinitePay! Pedido enviado para Aguardando aprovação.",
+            "pedido": pedido.to_dict(),
+        })
+
+    return jsonify({
+        "paid": False,
+        "mensagem": "A InfinitePay informou que este pagamento ainda não foi concluído.",
+        "pedido": pedido.to_dict(),
+    })
+
+
+@app.post("/api/admin/pedidos/<int:pedido_id>/confirmar-pix")
+@login_admin_obrigatorio
+def admin_confirmar_pix_manual(pedido_id):
+    pedido = Pedido.query.get_or_404(pedido_id)
+    if pedido.pago and pedido.status in STATUS_KANBAN:
+        return jsonify({
+            "mensagem": "Este pedido já estava confirmado.",
+            "pedido": pedido.to_dict(),
+        })
+
+    if "pix" not in (pedido.forma_pagamento or "").lower():
+        return erro("A confirmação manual é exclusiva para pedidos via PIX.", 400)
+
+    ativar_pedido_pago(pedido, "pix")
+    return jsonify({
+        "mensagem": "Pagamento PIX confirmado manualmente! Pedido enviado para Aguardando aprovação.",
+        "pedido": pedido.to_dict(),
+    })
 
 
 if __name__ == "__main__":

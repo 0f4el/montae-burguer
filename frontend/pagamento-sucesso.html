@@ -71,7 +71,14 @@
             showAction('Voltar à loja', () => window.location.replace('./'), false);
         }
 
-        async function confirmPayment() {
+        const MAX_TENTATIVAS_AUTO = 5;
+        const INTERVALO_TENTATIVA_MS = 3000;
+
+        function aguardar(ms) {
+            return new Promise(resolve => setTimeout(resolve, ms));
+        }
+
+        async function confirmPayment(tentativa = 1) {
             const params = new URLSearchParams(window.location.search);
             const orderNsu = params.get('order_nsu');
             const transactionNsu = params.get('transaction_nsu');
@@ -101,15 +108,29 @@
 
                 if (!response.ok) {
                     const error = await response.json().catch(() => ({}));
-                    throw new Error(error.detail || 'Não foi possível validar o pagamento.');
+                    const err = new Error(error.detail || 'Não foi possível validar o pagamento.');
+                    err.status = response.status;
+                    throw err;
                 }
 
                 const payment = await response.json();
                 if (!payment.paid) {
+                    if (tentativa < MAX_TENTATIVAS_AUTO) {
+                        statusElement.textContent = `Aguardando compensação do PIX na InfinitePay... (tentativa ${tentativa + 1} de ${MAX_TENTATIVAS_AUTO})`;
+                        await aguardar(INTERVALO_TENTATIVA_MS);
+                        return confirmPayment(tentativa + 1);
+                    }
                     loader.classList.add('hidden');
-                    statusElement.textContent = 'O pagamento ainda não foi confirmado. Você pode voltar ao checkout e tentar novamente.';
+                    statusElement.textContent = 'O pagamento ainda está sendo processado. Você pode tentar verificar novamente ou voltar à loja para acompanhar seu pedido.';
+                    showAction('Verificar novamente', () => {
+                        actionsElement.innerHTML = '';
+                        actionsElement.classList.add('hidden');
+                        loader.classList.remove('hidden');
+                        statusElement.textContent = 'Validando confirmação na InfinitePay...';
+                        confirmPayment(1);
+                    });
                     if (pendingOrder?.payment?.checkoutUrl) {
-                        showAction('Voltar ao pagamento', () => window.location.assign(pendingOrder.payment.checkoutUrl));
+                        showAction('Voltar ao pagamento', () => window.location.assign(pendingOrder.payment.checkoutUrl), false);
                     }
                     showAction('Voltar à loja', () => window.location.replace('./'), false);
                     return;
@@ -117,13 +138,20 @@
 
                 mostrarSucesso(payment.pedido);
             } catch (error) {
+                const erroTransitorio = !error.status || error.status >= 500;
+                if (erroTransitorio && tentativa < MAX_TENTATIVAS_AUTO) {
+                    statusElement.textContent = `Reconectando para confirmar seu pagamento... (tentativa ${tentativa + 1} de ${MAX_TENTATIVAS_AUTO})`;
+                    await aguardar(INTERVALO_TENTATIVA_MS);
+                    return confirmPayment(tentativa + 1);
+                }
                 loader.classList.add('hidden');
                 statusElement.textContent = `${error.message || 'Não conseguimos validar o pagamento agora.'} A hamburgueria também recebe a confirmação automaticamente.`;
                 showAction('Tentar novamente', () => {
                     actionsElement.innerHTML = '';
                     actionsElement.classList.add('hidden');
                     loader.classList.remove('hidden');
-                    confirmPayment();
+                    statusElement.textContent = 'Validando confirmação na InfinitePay...';
+                    confirmPayment(1);
                 });
                 showAction('Voltar à loja', () => window.location.replace('./'), false);
             }

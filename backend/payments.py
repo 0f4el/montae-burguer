@@ -90,13 +90,28 @@ def criar_checkout_infinitepay(nome, total):
             502,
         )
 
-    return {"checkout_url": checkout_url, "order_nsu": order_nsu}, None
+    return {
+        "checkout_url": checkout_url,
+        "order_nsu": order_nsu,
+        "invoice_slug": (
+            payment_data.get("invoice_slug") or payment_data.get("slug") or None
+        ),
+    }, None
 
 
 def consultar_pagamento_infinitepay(order_nsu, transaction_nsu, slug):
     config, erro = infinitepay_config()
     if erro:
         return None, erro
+
+    order_nsu = str(order_nsu or "").strip()
+    transaction_nsu = str(transaction_nsu or "").strip()
+    slug = str(slug or "").strip()
+    if not order_nsu or not transaction_nsu or not slug:
+        return None, (
+            jsonify({"detail": "Dados insuficientes para consultar o pagamento na InfinitePay."}),
+            400,
+        )
 
     payload = {
         "handle": config["handle"],
