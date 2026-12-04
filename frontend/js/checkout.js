@@ -85,7 +85,8 @@ function initAutocomplete() {
 
     autocompleteInstance = new google.maps.places.Autocomplete(input, {
         types: ['address'],
-        componentRestrictions: { 'country': ['br'] }
+        componentRestrictions: { 'country': ['br'] },
+        fields: ['address_components', 'formatted_address', 'geometry']
     });
 
     autocompleteInstance.addListener('place_changed', onPlaceChanged);
